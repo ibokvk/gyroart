@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Hareketli Fırça - Bölüm 1</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        html, body {
+            margin: 0; padding: 0; width: 100%; height: 100%;
+            overflow: hidden; touch-action: none; cursor: none;
+            background-color: #111827; /* bg-gray-900 */
+        }
+        canvas {
+            display: block;
+            position: absolute;
+            top: 0; left: 0;
+        }
+        #levelCanvas { z-index: 10; } /* Yol çizgileri */
+        #trailCanvas { z-index: 15; } /* Fırça izi */
+        #gameCanvas  { z-index: 20; } /* Oyuncu topu */
+        #startOverlay, #messageOverlay { z-index: 30; }
+        #instructions { z-index: 25; }
+        
+        .fade-out { opacity: 0; transition: opacity 1s ease-out; }
+    </style>
+</head>
+<body class="relative w-screen h-screen overflow-hidden">
+
+    <!-- 1. Seviye Canvas (Yolun görünümü) -->
+    <canvas id="levelCanvas"></canvas>
+    
+    <!-- 2. Fırça İzi Canvas -->
+    <canvas id="trailCanvas"></canvas>
+    
+    <!-- 3. Oyun Canvas (Oyuncu topu) -->
+    <canvas id="gameCanvas"></canvas>
+
+    <!-- 4. Başlangıç Ekranı -->
+    <div id="startOverlay" class="absolute inset-0 bg-black bg-opacity-70 z-30 flex items-center justify-center p-4">
+        <div class="bg-gray-800 p-8 rounded-2xl shadow-2xl max-w-sm w-full flex flex-col items-center text-center space-y-6">
+            <h1 class="text-3xl font-bold text-white">Hareketli Fırça: Bölüm 1</h1>
+            <p class="text-lg text-gray-300">
+                Topu kontrol etmek için telefonu hareket ettirin. Yoldan çıkmadan tüm hedefleri (checkpoint) toplayın!
+            </p>
+            <button id="startButton" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-6 rounded-lg text-xl shadow-lg transition-all w-full">
+                Başla
+            </button>
+            <p id="errorText" class="text-red-400 pt-2 hidden"></p>
+        </div>
+    </div>
+
+    <!-- 5. Mesaj Ekranı (Kazanma/Kaybetme) -->
+    <div id="messageOverlay" class="hidden absolute inset-0 bg-black bg-opacity-70 z-30 flex items-center justify-center p-4">
+        <div class="bg-gray-800 p-8 rounded-2xl shadow-2xl max-w-sm w-full flex flex-col items-center text-center space-y-6">
+            <h1 id="messageTitle" class="text-4xl font-bold text-white">Kazandın!</h1>
+            <p id="messageText" class="text-lg text-gray-300">Tebrikler, tüm hedefleri topladın.</p>
+            <button id="restartButton" class="bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-6 rounded-lg text-xl shadow-lg transition-all w-full">
+                Tekrar Oyna
+            </button>
+        </div>
+    </div>
+
+    <!-- 6. Talimatlar -->
+    <div id="instructions" class="absolute top-4 left-4 z-20 text-gray-300 bg-gray-900 bg-opacity-50 p-3 rounded-md transition-opacity duration-1000 hidden">
+        <p>Yoldan çıkma!</p>
+        <p>Yeniden başlamak için salla.</p>
+    </div>
+
+    <script>
+        // --- Canvas Elementleri ---
+        const levelCanvas = document.getElementById('levelCanvas');
+        const levelCtx = levelCanvas.getContext('2d');
+        const trailCanvas = document.getElementById('trailCanvas');
+        const trailCtx = trailCanvas.getContext('2d');
+        const gameCanvas = document.getElementById('gameCanvas');
+        const gameCtx = gameCanvas.getContext('2d');
+        
+        // Görünmez çarpışma canvas'ı
+        const trackCanvas = document.createElement('canvas');
+        const trackCtx = trackCanvas.getContext('2d');
+
+        // --- UI Elementleri ---
+        const startOverlay = document.getElementById('startOverlay');
+        const startButton = document.getElementById('startButton');
+        const errorText = document.getElementById('errorText');
+        const instructions = document.getElementById('instructions');
+        const messageOverlay = document.getElementById('messageOverlay');
+        const messageTitle = document.getElementById('messageTitle');
+        const messageText = document.getElementById('messageText');
+        const restartButton = document.getElementById('restartButton');
+
+        // --- Oyun Durumu ve Fizik ---
+        let gameState = 'start'; // 'start', 'playing', 'won', 'lost'
+        let level1 = {};
+        let posX = 0, posY = 0;
+        let velX = 0, velY = 0;
+        let accX = 0, accY = 0; // İvmeölçer girdisi
+        let hue = 120; // Oyuncu rengi (yeşil)
+        let animationFrameId = null;
+
+        const SENSITIVITY = 0.15;    // Yavaşlatıldı
+        const DAMPING = 0.92;      // Biraz daha fazla süzülme
+        const PLAYER_RADIUS = 10;
+        const SHAKE_THRESHOLD = 15;
+        let lastShakeTime = 0;
+        const SHAKE_COOLDOWN = 1000;
+
+        // --- Bezier Eğrisi Yardımcı Fonksiyonları ---
+
+        // t (0-1 arası) değerine göre kuadratik bezier eğrisi üzerindeki noktayı hesaplar
+        function getQuadraticBezierPoint(t, p0, p1, p2) {
+            const u = 1 - t;
+            const tt = t * t;
+            const uu = u * u;
+            const ut = u * t;
+            
+            const x = uu * p0.x + 2 * ut * p1.x + tt * p2.x;
+            const y = uu * p0.y + 2 * ut * p1.y + tt * p2.y;
+            
+            return { x, y };
+        }
+
+        // Bir kavisli çizgiyi, çok sayıda küçük düz çizgiye dönüştürür
+        function flattenCurve(p0, p1, p2, steps = 15) {
+            const points = [];
+            for (let i = 0; i <= steps; i++) {
+                const t = i / steps;
+                points.push(getQuadraticBezierPoint(t, p0, p1, p2));
+            }
+            return points;
+        }
+
+        // İki nokta arasındaki çizgi segmentinin normalini (dik vektör) alır
+        function getNormal(p1, p2) {
+            const dx = p2.x - p1.x;
+            const dy = p2.y - p1.y;
+            const mag = Math.sqrt(dx * dx + dy * dy);
+            if (mag === 0) return [null, null];
+            return [-dy / mag, dx / mag]; // [nx, ny]
+        }
+        
+        // Düzleştirilmiş yol üzerinde yatay bir çizginin (y) kesişim noktasını bulur
+        function findIntersectionOnFlattenedPath(y, pathPoints) {
+            for (let i = 0; i < pathPoints.length - 1; i++) {
+                const pA = pathPoints[i];
+                const pB = pathPoints[i+1];
+
+                // Çizgi segmenti yatay çizgiyi kesiyor mu?
+                if ((pA.y <= y && pB.y >= y) || (pA.y >= y && pB.y <= y)) {
+                    // Segment dikey mi?
+                    if (pA.x === pB.x) {
+                        return { x: pA.x, y: y };
+                    }
+                    // Eğim (m)
+                    const m = (pB.y - pA.y) / (pB.x - pA.x);
+                    if (m === 0) continue; // Yatay segment, kesişim yok (veya sonsuz)
+                    
+                    // x = (y - y1) / m + x1
+                    const x = (y - pA.y) / m + pA.x;
+                    return { x: x, y: y };
+                }
+            }
+            return null; // Kesişim bulunamadı
+        }
+
+
+        // --- Seviye Verisini Tanımlama ---
+        function defineLevel() {
+            const w = levelCanvas.width;
+            const h = levelCanvas.height;
+            const cx = w / 2;
+            const cy = h / 2;
+
+            const isLandscape = w > h;
+            const levelHeight = h * (isLandscape ? 0.8 : 0.6);
+            const levelWidth = levelHeight * 0.8; // 'A' harfi oranı
+
+            // Ana 5 nokta
+            const p1 = { x: cx, y: cy - levelHeight / 2 }; // Tepe
+            const p2 = { x: cx - levelWidth / 2, y: cy + levelHeight / 2 }; // Sol alt
+            const p3 = { x: cx + levelWidth / 2, y: cy + levelHeight / 2 }; // Sağ alt
+
+            // Kavisli bacaklar için kontrol noktaları
+            const cp_l = { x: cx - levelWidth * 0.8, y: cy - levelHeight * 0.1 };
+            const cp_r = { x: cx + levelWidth * 0.8, y: cy - levelHeight * 0.1 };
+
+            // Kavisli bacakları küçük düz çizgilere ayır
+            const leftLegPoints = flattenCurve(p2, cp_l, p1);
+            const rightLegPoints = flattenCurve(p1, cp_r, p3);
+
+            // Orta çizgi Y seviyesi
+            const crossbarY = cy + levelHeight * 0.1;
+            
+            // Orta çizginin kavisli bacakları KESTİĞİ noktaları bul
+            const p4 = findIntersectionOnFlattenedPath(crossbarY, leftLegPoints);
+            const p5 = findIntersectionOnFlattenedPath(crossbarY, rightLegPoints);
+            
+            // Eğer p4 veya p5 bulunamazsa (hata durumu), varsayılan bir orta çizgi kullan
+            const final_p4 = p4 || { x: cx - levelWidth / 4, y: crossbarY };
+            const final_p5 = p5 || { x: cx + levelWidth / 4, y: crossbarY };
+
+            const lines = [];
+            
+            // Sol bacak çizgilerini ekle (Segments 0-14)
+            for (let i = 0; i < leftLegPoints.length - 1; i++) {
+                lines.push({ type: 'line', start: leftLegPoints[i], end: leftLegPoints[i+1] });
+            }
+            // Sağ bacak çizgilerini ekle (Segments 15-29)
+            for (let i = 0; i < rightLegPoints.length - 1; i++) {
+                lines.push({ type: 'line', start: rightLegPoints[i], end: rightLegPoints[i+1] });
+            }
+            
+            // Orta çizgiyi ekle (Segment 30)
+            lines.push({ type: 'line', start: final_p4, end: final_p5 });
+            
+            // DÜZELTME: Eksik iç üçgen çizgilerini ekle
+            lines.push({ type: 'line', start: p1, end: final_p4 }); // (Segment 31)
+            lines.push({ type: 'line', start: p1, end: final_p5 }); // (Segment 32)
+
+
+            return {
+                pathWidth: 40,
+                checkpointRadius: 15,
+                lines: lines,
+                checkpoints: [
+                    { ...p1, hit: false },
+                    { ...p2, hit: false },
+                    { ...p3, hit: false },
+                    { ...final_p4, hit: false },
+                    { ...final_p5, hit: false }
+                ],
+                startPoint: p2 // Sol alttan başla
+            };
+        }
+
+        // (GÖRÜNMEZ) Çarpışma tespiti için arka plana solid (düz) bir yol çizer
+        function drawLevelTrack(ctx) {
+            ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+            ctx.strokeStyle = 'white'; // Sadece 'track' olduğunu bilmek için
+            ctx.lineWidth = level1.pathWidth;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round'; // Bu, küçük çizgilerin birleşim yerlerini yuvarlatır
+            
+            level1.lines.forEach(segment => {
+                ctx.beginPath();
+                ctx.moveTo(segment.start.x, segment.start.y);
+                ctx.lineTo(segment.end.x, segment.end.y);
+                ctx.stroke();
+            });
+        }
+
+        // (GÖRÜNÜR) Oyuncunun göreceği kesik çizgili yolu ve checkpoint'leri çizer
+        function drawLevelVisuals(ctx) {
+            ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+            ctx.strokeStyle = '#4b5563'; // gray-600
+            ctx.lineWidth = 2;
+            ctx.setLineDash([15, 18]); // Aralık
+            
+            const d = level1.pathWidth / 2;
+            const numLegSegments = 15; // flattenCurve steps
+
+            // DÜZELTME: Her bir yolu ayrı ayrı çizmek için yardımcı fonksiyon
+            const drawPathLanes = (segments) => {
+                const outerPath = new Path2D();
+                const innerPath = new Path2D();
+                
+                for (let i = 0; i < segments.length; i++) {
+                    const segment = segments[i];
+                    // Segmentin start ve end noktalarının geçerli olduğundan emin ol
+                    if (!segment || !segment.start || !segment.end) continue; 
+                    
+                    const [nx, ny] = getNormal(segment.start, segment.end);
+                    if (nx === null) continue;
+
+                    if (i === 0) { // Path'in BAŞLANGICI
+                        outerPath.moveTo(segment.start.x + nx * d, segment.start.y + ny * d);
+                        innerPath.moveTo(segment.start.x - nx * d, segment.start.y - ny * d);
+                    }
+                    outerPath.lineTo(segment.end.x + nx * d, segment.end.y + ny * d);
+                    innerPath.lineTo(segment.end.x - nx * d, segment.end.y - ny * d);
+                }
+                // Yolları çiz (Kesik çizgi deseni burada uygulanır)
+                ctx.stroke(outerPath);
+                ctx.stroke(innerPath);
+            };
+
+            // 'lines' array'inden segment gruplarını ayır
+            const leftLegSegments = level1.lines.slice(0, numLegSegments);
+            const rightLegSegments = level1.lines.slice(numLegSegments, numLegSegments * 2);
+            const middleBarSegment = [level1.lines[numLegSegments * 2]];
+            const innerLeftSegment = [level1.lines[numLegSegments * 2 + 1]];
+            const innerRightSegment = [level1.lines[numLegSegments * 2 + 2]];
+
+            // Her bir yolu (ve şeritlerini) çiz
+            drawPathLanes(leftLegSegments);
+            drawPathLanes(rightLegSegments);
+            drawPathLanes(middleBarSegment);
+            drawPathLanes(innerLeftSegment);
+            drawPathLanes(innerRightSegment);
+
+
+            ctx.setLineDash([]); // Düz çizgiye dön
+
+            // Checkpoint'leri çiz
+            level1.checkpoints.forEach(cp => {
+                ctx.beginPath();
+                ctx.arc(cp.x, cp.y, level1.checkpointRadius, 0, Math.PI * 2);
+                ctx.fillStyle = cp.hit ? 'rgba(74, 222, 128, 0.7)' : 'rgba(239, 68, 68, 0.7)'; // green-400 / red-500
+                ctx.fill();
+            });
+        }
+
+        // --- Oyun Döngüsü ve Çizim ---
+        function drawPlayer(ctx) {
+            ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+            ctx.beginPath();
+            ctx.arc(posX, posY, PLAYER_RADIUS, 0, Math.PI * 2);
+            ctx.fillStyle = `hsl(${hue}, 100%, 70%)`;
+            ctx.shadowColor = `hsl(${hue}, 100%, 70%)`;
+            ctx.shadowBlur = 15;
+            ctx.fill();
+            ctx.shadowBlur = 0;
+        }
+
+        function drawTrail(ctx) {
+            // Fırça izini yavaşça soldur
+            ctx.fillStyle = 'rgba(17, 24, 39, 0.1)'; // bg-gray-900 %10 opacity
+            ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+
+            // Yeni izi ekle
+            ctx.beginPath();
+            ctx.arc(posX, posY, PLAYER_RADIUS / 2, 0, Math.PI * 2);
+            ctx.fillStyle = `hsla(${hue}, 100%, 70%, 0.5)`;
+            ctx.shadowColor = `hsl(${hue}, 100%, 70%)`;
+            ctx.shadowBlur = 10;
+            ctx.fill();
+            ctx.shadowBlur = 0;
+        }
+
+        function updatePhysics() {
+            velX = velX * DAMPING + accX * SENSITIVITY;
+            velY = velY * DAMPING - accY * SENSITIVITY; // Y ekseni ters
+
+            posX += velX;
+            posY += velY;
+
+            // Sınır Kontrolü
+            if (posX - PLAYER_RADIUS < 0) { posX = PLAYER_RADIUS; velX = 0; }
+            if (posX + PLAYER_RADIUS > gameCanvas.width) { posX = gameCanvas.width - PLAYER_RADIUS; velX = 0; }
+            if (posY - PLAYER_RADIUS < 0) { posY = PLAYER_RADIUS; velY = 0; }
+            if (posY + PLAYER_RADIUS > gameCanvas.height) { posY = gameCanvas.height - PLAYER_RADIUS; velY = 0; }
+        }
+
+        function checkCollisions() {
+            // 1. Checkpoint çarpışması
+            level1.checkpoints.forEach(cp => {
+                if (cp.hit) return;
+                const dist = Math.sqrt((posX - cp.x)**2 + (posY - cp.y)**2);
+                if (dist < PLAYER_RADIUS + level1.checkpointRadius) {
+                    cp.hit = true;
+                    hue = (hue + 70) % 360; // Renk değiştir
+                    drawLevelVisuals(levelCtx); // Checkpoint'i güncelle
+                }
+            });
+
+            // 2. Yoldan çıkma (Kaybetme)
+            // Görünmez track canvas'taki pikseli kontrol et
+            const pixelData = trackCtx.getImageData(Math.round(posX), Math.round(posY), 1, 1).data;
+            if (pixelData[0] === 0 && pixelData[1] === 0 && pixelData[2] === 0) { // Siyah piksel = yol dışı
+                gameState = 'lost';
+            }
+        }
+
+        function checkWinCondition() {
+            if (level1.checkpoints.every(cp => cp.hit)) {
+                gameState = 'won';
+            }
+        }
+
+        function gameLoop() {
+            if (gameState !== 'playing') {
+                stopGameLoop(); // Oyunu durdur
+                if (gameState === 'won') {
+                    showEndScreen(true);
+                } else if (gameState === 'lost') {
+                    showEndScreen(false);
+                }
+                return;
+            }
+
+            updatePhysics();
+            checkCollisions();
+            if (gameState === 'playing') checkWinCondition(); // Durum değişmiş olabilir
+            
+            drawPlayer(gameCtx);
+            drawTrail(trailCtx);
+
+            animationFrameId = requestAnimationFrame(gameLoop);
+        }
+
+        function startGameLoop() {
+            if (animationFrameId === null) {
+                gameState = 'playing';
+                animationFrameId = requestAnimationFrame(gameLoop);
+            }
+        }
+
+        function stopGameLoop() {
+            if (animationFrameId !== null) {
+                cancelAnimationFrame(animationFrameId);
+                animationFrameId = null;
+            }
+        }
+        
+        function showEndScreen(didWin) {
+            stopGameLoop();
+            if (didWin) {
+                messageTitle.textContent = 'Kazandın!';
+                messageText.textContent = 'Tebrikler, bölümü tamamladın.';
+                restartButton.classList.remove('bg-red-600', 'hover:bg-red-700');
+                restartButton.classList.add('bg-green-600', 'hover:bg-green-700');
+            } else {
+                messageTitle.textContent = 'Kaybettin!';
+                messageText.textContent = 'Yoldan çıktın. Tekrar dene.';
+                restartButton.classList.remove('bg-green-600', 'hover:bg-green-700');
+                restartButton.classList.add('bg-red-600', 'hover:bg-red-700');
+            }
+            messageOverlay.classList.remove('hidden');
+            messageOverlay.classList.add('flex');
+        }
+
+        // --- Olay Dinleyicileri ve Başlatma ---
+
+        // Hareket sensöründen veriyi al
+        function handleMotion(event) {
+            const accG = event.accelerationIncludingGravity;
+            if (!accG || accG.x == null) return;
+            
+            const isLandscape = window.innerWidth > window.innerHeight;
+            
+            if (isLandscape) {
+                // Cihaz sola yatık (home tuşu sağda)
+                if (window.screen.orientation?.angle === 90) {
+                    accX = accG.y;
+                    accY = -accG.x;
+                } 
+                // Cihaz sağa yatık (home tuşu solda)
+                else if (window.screen.orientation?.angle === 270 || window.screen.orientation?.angle === -90) {
+                    accX = -accG.y;
+                    accY = accG.x;
+                }
+                // Yön algılanamazsa varsayılan
+                else {
+                    accX = accG.y;
+                    accY = -accG.x;
+                }
+            } else { // Dikey
+                accX = accG.x;
+                accY = accG.y;
+            }
+
+            // Sallama algılama
+            const acc = event.acceleration;
+            if (acc && acc.x != null && gameState === 'playing') {
+                const magnitude = Math.sqrt(acc.x**2 + acc.y**2 + acc.z**2);
+                const now = new Date().getTime();
+                if (magnitude > SHAKE_THRESHOLD && (now - lastShakeTime > SHAKE_COOLDOWN)) {
+                    lastShakeTime = now;
+                    setupLevel(); // Bölümü yeniden başlat
+                }
+            }
+        }
+
+        // Cihaz sensör izni
+        async function requestPermission() {
+            if (typeof DeviceMotionEvent.requestPermission === 'function') {
+                try {
+                    const permissionState = await DeviceMotionEvent.requestPermission();
+                    if (permissionState === 'granted') return true;
+                } catch (error) {
+                    console.error('İzin isteme hatası:', error);
+                }
+            } else if (window.DeviceMotionEvent) {
+                // iOS < 13 veya Android (izin gerekmez)
+                return true;
+            }
+            return false;
+        }
+
+        // Tüm canvas'ları yeniden boyutlandır
+        function resizeAll() {
+            [levelCanvas, trailCanvas, gameCanvas, trackCanvas].forEach(c => {
+                c.width = window.innerWidth;
+                c.height = window.innerHeight;
+            });
+            // Yeniden boyutlandırmadan sonra seviyeyi tekrar kur
+            if (gameState !== 'start') {
+                setupLevel();
+            }
+        }
+
+        // Fırçayı başlangıç pozisyonuna ayarla
+        function resetBrush() {
+            if (level1.startPoint) {
+                posX = level1.startPoint.x;
+                posY = level1.startPoint.y;
+                velX = 0;
+                velY = 0;
+                hue = 120; // Başlangıç rengi (yeşil)
+                // Başlangıçta fırça izlerini temizle
+                trailCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
+                drawPlayer(gameCtx); // Oyuncuyu başlangıçta çiz
+            }
+        }
+
+        // Seviyeyi kurar (veya yeniden başlatır)
+        function setupLevel() {
+            level1 = defineLevel();
+            drawLevelTrack(trackCtx);
+            drawLevelVisuals(levelCtx);
+            resetBrush();
+            gameState = 'playing'; // Oynanmaya hazır
+            messageOverlay.classList.add('hidden');
+            messageOverlay.classList.remove('flex');
+            startGameLoop(); // Oyun döngüsünü başlat
+        }
+
+        // Başlat butonuna tıklama
+        startButton.addEventListener('click', async () => {
+            const granted = await requestPermission();
+            
+            if (granted) {
+                startOverlay.style.display = 'none';
+                instructions.classList.remove('hidden');
+                setTimeout(() => instructions.classList.add('fade-out'), 10000);
+                
+                window.addEventListener('devicemotion', handleMotion);
+                resizeAll(); // İlk kurulum - Canvas boyutlarını ayarla
+                setupLevel(); // DÜZELTME: Seviyeyi ilk kez kur ve çiz
+            } else {
+                errorText.textContent = 'Hareket sensörlerine izin vermelisiniz.';
+                errorText.classList.remove('hidden');
+                startButton.disabled = true;
+            }
+        });
+
+        // Tekrar Oyna butonuna tıklama
+        restartButton.addEventListener('click', () => {
+            setupLevel();
+        });
+
+        // Pencere yeniden boyutlandırıldığında her şeyi ayarla
+        window.addEventListener('resize', resizeAll);
+
+    </script>
+</body>
+</html>
